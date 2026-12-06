@@ -114,8 +114,17 @@ pub trait Lifecycle: Send + Sync {
         Ok(())
     }
 
-    /// The relay has left because its program was replaced, and its port is free: start the new
-    /// program where no service manager does (a Windows task restarts only what failed).
+    /// Whether a relay whose program was replaced gives its port to the new program at once
+    /// (`replaced` starts it) and only finishes what it has open. Otherwise it serves on, new
+    /// connections too, until no request is in flight: with sessions that keep a request open
+    /// at all times (the desktop app's), that moment may never come.
+    fn hands_over(&self) -> bool {
+        false
+    }
+
+    /// The relay's program was replaced and it no longer listens, so its port is free: start
+    /// the new program where no service manager does (a Windows task restarts only what
+    /// failed). The relay still finishes the requests it has open.
     fn replaced(&self) -> Result<()> {
         Ok(())
     }
@@ -569,6 +578,13 @@ pub async fn serve(
             _ = ticks.tick(), if !draining => {
                 match check(&state, program.as_deref(), started).await {
                     Some(Leave::Upgrade) => {
+                        if state.options.lifecycle.hands_over() {
+                            state.events.log(&format!(
+                                "program replaced; the new program takes the port, this one finishes what is open ({} in flight)",
+                                state.in_flight.now()
+                            ));
+                            break Leave::Upgrade;
+                        }
                         state.events.log(&format!(
                             "program replaced; leaving once no request is in flight ({} now)",
                             state.in_flight.now()
@@ -600,6 +616,14 @@ pub async fn serve(
     // No new connections from here on: a session's next one finds the next relay. Kept-alive
     // connections close once the request on them, if any, is done, its last frames sent.
     drop(listener);
+    if matches!(leave, Leave::Upgrade) {
+        let lifecycle = state.options.lifecycle.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || lifecycle.replaced()).await {
+            state
+                .events
+                .log(&format!("starting the new program failed: {e:#}"));
+        }
+    }
     if tokio::time::timeout(CLOSE_WITHIN, graceful.shutdown())
         .await
         .is_err()
@@ -610,15 +634,7 @@ pub async fn serve(
         ));
     }
     match leave {
-        Leave::Upgrade => {
-            state.events.log("left for the new program");
-            let lifecycle = state.options.lifecycle.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || lifecycle.replaced()).await {
-                state
-                    .events
-                    .log(&format!("starting the new program failed: {e:#}"));
-            }
-        }
+        Leave::Upgrade => state.events.log("left for the new program"),
         Leave::Idle => {
             state.events.log(&format!(
                 "the app account is off and no request came for {} s; left",
