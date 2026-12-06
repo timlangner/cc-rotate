@@ -169,6 +169,14 @@ async fn fake_handle(
             .body(BodyExt::boxed(Full::new(Bytes::from(LIMIT_BODY))))
             .unwrap());
     }
+    if path.contains("status=404") {
+        return Ok(Response::builder()
+            .status(404)
+            .header("content-type", "application/json")
+            .header("request-id", "req_gone")
+            .body(BodyExt::boxed(Full::new(Bytes::from(NOT_FOUND_BODY))))
+            .unwrap());
+    }
     for code in [529u16, 429] {
         if path.contains(&format!("status={code}")) {
             return Ok(Response::builder()
@@ -1105,6 +1113,27 @@ async fn resend_stops_when_the_login_is_one_already_tried() {
     assert_eq!(&body_of(resp).await[..], LIMIT_BODY.as_bytes());
     assert_eq!(fake.seen().len(), 1);
     assert!(events.resent().is_empty());
+}
+
+const NOT_FOUND_BODY: &str =
+    r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-nope"}}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_model_request_says_why_in_the_log_and_passes_unchanged() {
+    let fake = fake_upstream().await;
+    let relay = relay_to(fake.addr, Switch::new(token(2, "tok-b"))).await;
+    let resp = relay
+        .send(model_request(&relay, "?status=404", Some("Bearer home")))
+        .await;
+    assert_eq!(resp.status(), 404);
+    assert_eq!(&body_of(resp).await[..], NOT_FOUND_BODY.as_bytes());
+    let lines = relay.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "req_gone account=2 refused: not_found_error: model: claude-nope"),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -24,7 +24,7 @@ use ccr_core::relay::RelayConfig;
 use ccr_core::relay_proto::{self, Route};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version, header};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_rustls::HttpsConnector;
@@ -863,6 +863,25 @@ fn loggable(value: Option<&HeaderValue>) -> String {
     if v.is_empty() { "-".into() } else { v }
 }
 
+/// The most of a refused model request's body that is read for the log.
+const ERROR_BODY_MAX: usize = 64 * 1024;
+
+/// What an Anthropic error body says, for the log: `<type>: <message>`, on one line and cut
+/// short. `None` when it is not such a body. The message names what was refused (a model, a
+/// parameter), never a login.
+fn error_note(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    let kind = error.get("type")?.as_str()?;
+    let message = error.get("message").and_then(|m| m.as_str()).unwrap_or("");
+    let text: String = format!("{kind}: {message}")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    Some(text)
+}
+
 /// The usage headers of a response, for the log (spec 13): `<name>=<value>` for each
 /// `anthropic-ratelimit-unified-*` header, the prefix left out. They are usage numbers, reset
 /// times and states, not secrets; any other character is dropped.
@@ -1258,6 +1277,28 @@ async fn forward(
                     request_model.clone(),
                 );
                 return respond_with(rparts, metered.boxed(), head);
+            }
+            // Why Anthropic refused a model request is in the answer's body alone: read it
+            // for the log, and send it on as it came.
+            if model && (400..500).contains(&status) && plain && !head {
+                return match Limited::new(rbody, ERROR_BODY_MAX).collect().await {
+                    Ok(read) => {
+                        let bytes = read.to_bytes();
+                        if let Some(why) = error_note(&bytes) {
+                            st.events
+                                .log(&format!("{request_id} account={account} refused: {why}"));
+                        }
+                        respond_with(
+                            rparts,
+                            Full::new(bytes).map_err(|n| match n {}).boxed(),
+                            head,
+                        )
+                    }
+                    Err(_) => {
+                        log(502, &request_id, Some(account), "error body unreadable");
+                        bare(StatusCode::BAD_GATEWAY)
+                    }
+                };
             }
             return respond(rparts, rbody, head);
         }
