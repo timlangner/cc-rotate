@@ -1733,6 +1733,89 @@ async fn answers(port: u16) -> bool {
         .unwrap()
 }
 
+/// A relay that gives its port to the new program at once, and notes when it was to start it.
+#[derive(Default)]
+struct HandsOver {
+    replaced: std::sync::atomic::AtomicBool,
+}
+
+impl ccr_relay::Lifecycle for HandsOver {
+    fn hands_over(&self) -> bool {
+        true
+    }
+
+    fn replaced(&self) -> anyhow::Result<()> {
+        self.replaced
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_hands_the_port_over_and_finishes_what_is_open() {
+    let fake = fake_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("cc-rotate-ctl");
+    std::fs::write(&program, "version 1").unwrap();
+    let lifecycle = Arc::new(HandsOver::default());
+    let options = Options {
+        check_every: Duration::from_millis(30),
+        program: Some(program.clone()),
+        lifecycle: lifecycle.clone(),
+        ..Options::default()
+    };
+    let relay = relay_holding(
+        fake.addr,
+        Switch::new(token(2, "tok-b")),
+        Arc::new(Recorder::default()),
+        options,
+    )
+    .await;
+    let port = relay.cfg.port;
+    let resp = relay
+        .send(model_request(&relay, "?sse=gated", Some("Bearer home")))
+        .await;
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(
+        &first[..],
+        b"event: a
+
+"
+    );
+
+    // An upgrade replaces the program while the stream is open: the port is free at once, for
+    // the new program, which the relay was told to start.
+    std::fs::write(&program, "version 2, longer").unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while answers(port).await || !lifecycle.replaced.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the port was never handed over");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!relay.task.is_finished(), "left before the stream ended");
+
+    fake.state.release.notify_one();
+    let mut rest = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.unwrap().into_data() {
+            rest.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(
+        &rest[..],
+        b"event: z
+
+",
+        "the open stream finished"
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(5), relay.task)
+        .await
+        .expect("the relay did not leave once the stream ended");
+    ended.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn exits_after_upgrade_when_idle() {
     let fake = fake_upstream().await;

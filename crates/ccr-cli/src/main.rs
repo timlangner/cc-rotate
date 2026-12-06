@@ -869,12 +869,12 @@ fn relay_run() -> ExitCode {
     // SIGKILL, SIGTERM from its service), the system releases it and the next relay can start.
     // One the service started waits for it, and takes over when the relay a launcher started
     // ends: exiting would only have the service start it again and again.
-    let _lock = match relay_lock(&data, from_service) {
+    let lock = match relay_lock(&data, from_service) {
         Ok(Some(lock)) => lock,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => return relay_start_failed(Some(&data), &e),
     };
-    let ready = match relay_ready(&data, program, program_at_start) {
+    let ready = match relay_ready(&data, program, program_at_start, lock) {
         Ok(Some(ready)) => ready,
         // Another relay (one from another data folder, say) already serves this port.
         Ok(None) => return ExitCode::SUCCESS,
@@ -894,6 +894,7 @@ fn relay_ready(
     data: &Paths,
     program: Option<PathBuf>,
     program_at_start: Option<ccr_relay::Fingerprint>,
+    lock: std::fs::File,
 ) -> Result<Option<impl FnOnce() -> Result<()> + use<>>> {
     use ccr_relay::RelayEvents;
     use std::sync::Arc;
@@ -946,6 +947,7 @@ fn relay_ready(
             program_at_start,
             lifecycle: Arc::new(RelayLifecycle {
                 paths: paths.clone(),
+                lock: std::sync::Mutex::new(Some(lock)),
             }),
             // Answers `CONNECT` once `desktop --proxy on` has made the certificate.
             proxy: Some(ccr_core::desktop_proxy::files(&paths.data_dir)),
@@ -976,6 +978,8 @@ fn relay_start_failed(data: Option<&Paths>, e: &anyhow::Error) -> ExitCode {
 /// Whether relay mode is on, and what the relay removes when it leaves for good (spec 10).
 struct RelayLifecycle {
     paths: Paths,
+    /// The lock that says a relay runs, held until the process ends or the relay hands over.
+    lock: std::sync::Mutex<Option<std::fs::File>>,
 }
 
 impl RelayLifecycle {
@@ -1000,10 +1004,16 @@ impl ccr_relay::Lifecycle for RelayLifecycle {
         ccr_core::relay_service::retire(&service, &self.paths.relay_config(), data_dir.as_deref())
     }
 
+    fn hands_over(&self) -> bool {
+        // launchd and systemd start the new program themselves, once this one has ended.
+        cfg!(windows)
+    }
+
     fn replaced(&self) -> Result<()> {
-        // launchd and systemd start the new program themselves; the Windows task does not after
-        // a clean exit, and desktop sessions on the proxy have no launcher that would.
+        // The Windows task does not start the new program after a clean exit, and desktop
+        // sessions on the proxy have no launcher that would. The new relay needs the lock.
         if cfg!(windows) && self.mode_on() {
+            drop(self.lock.lock().ok().and_then(|mut lock| lock.take()));
             ccr_core::relay::spawn_relay()?;
         }
         Ok(())
