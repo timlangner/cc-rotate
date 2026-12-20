@@ -25,10 +25,14 @@ Because every session lives in one profile, sessions can see and message each ot
   It records every usage limit Claude Code reports for the account, copies renewed logins back into the store, and starts a swap at 98% of a 5-hour limit or at 100% of a weekly limit.
 - A swap takes the same lock Claude Code uses when it renews a login, saves the outgoing account's latest login, and writes the next account's login into the profile.
   Claude Code notices the change and uses the new account on its next request.
+  Claude Code 2.1.339 and later would first stop each session to ask whether to continue on the new account, so setup turns that question off in the profile (`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` in its `settings.json`; set it to `"0"` to keep the question).
 - A turn that already hit a limit stops, and keeps the login it started with, so a swap alone would leave it waiting until that account resets.
   A hook in the cc-rotate profile waits in the background until the profile holds an account with room, then wakes the session, which carries on with that account (see **Unattended runs**).
 - Before picking an account, cc-rotate also reads the last usage Claude Code saw in each of your other Claude Code profiles, so an account an agent used up in its own profile is not picked.
   If an account still turns out to be used up right after a swap, cc-rotate moves on at once instead of waiting out the 2-minute minimum between swaps.
+- Sessions that another program runs (the Claude Agent SDK, Paseo, `claude -p`) have no status line.
+  While one is working, the cc-rotate app checks the account in use itself, every 5 to 20 minutes depending on how soon it would reach a limit, and swaps the same way.
+  This needs the app running and usage checks on.
 - Accounts that are not in use get a usage check from time to time: cc-rotate runs Claude Code's own `/usage` with that account's login in a scratch folder, which shows how much of each limit is used without sending a prompt or using any of the account's limits.
   A swap also checks the account it is about to use first when its usage data is more than 15 minutes old.
 - For accounts you choose, cc-rotate can also keep a 5-hour window running: as soon as one ends while the account isn't in use, Claude Code sends one short Haiku request with its login (see **Keeping 5-hour windows running**).
@@ -232,7 +236,16 @@ To leave out one account, untick **Use its weekly budget before it resets** on i
 To keep part of an account's week for yourself, set where rotation stops using it, on its page in the app or with `cc-rotate-ctl weekly-cap <label> 70` (`off` goes back to the setting).
 cc-rotate then treats 70% as that account's weekly limit, and only plans to use its budget up to there.
 
-### Keeping 5-hour windows running
+### Limit resets
+
+Claude Code can give an account limit resets: `/limit-reset` in Claude Code refills a limit at once, and each reset has a date it must be used by.
+cc-rotate can't read them yet, so tell it about them, on the account's page in the app or with `cc-rotate-ctl resets add <label> full --until 2026-12-15` (kinds: `full`, `weekly`, `fable`, `5-hour`; add `--count 2` for two).
+A refill doesn't move the account's weekly reset day, so a reset is worth the most early in a week, used up before the reset.
+cc-rotate plans for that: a full or weekly reset adds a week's budget to the week it has to be used in, and the account moves ahead in time to reach its limit before the reset expires and to use the refill before its weekly reset.
+When the account is at that limit, its line in `cc-rotate-ctl next --explain` and the app says it holds a reset: switch to it and run `/limit-reset`, then mark the reset used with **Used** on its page or `cc-rotate-ctl resets used <label>`.
+
+To use one account before every other for a while, whatever the plan says, use **Use first until** on its page or `cc-rotate-ctl burn-first <label> 2026-12-15` (`off` ends it).
+
 
 A 5-hour window starts with an account's first request and resets 5 hours later.
 An account that sits unused has no window running, so when rotation reaches it, its 5 hours only start then.
@@ -345,6 +358,8 @@ When its input or output isn't a terminal, it prints the status once and exits.
 | `cc-rotate-ctl weekly-limit <label> [auto\|yes\|no]` | Show or set whether an account has a weekly limit (`auto` detects it). |
 | `cc-rotate-ctl use-before-reset <label> [yes\|no]` | Show or set whether an account moves ahead when its weekly budget would reset unused. |
 | `cc-rotate-ctl weekly-cap <label> [<percent>\|off]` | Show or set the weekly usage at which rotation stops using an account, keeping the rest of its week for you. |
+| `cc-rotate-ctl resets [add <label> <kind> --until <when> \| used <label> [kind] \| clear <label>]` | Show, add or forget the limit resets your accounts hold. |
+| `cc-rotate-ctl burn-first <label> [<when>\|off]` | Show or set until when an account is used before every other. |
 | `cc-rotate-ctl keep-running <label> [yes\|no]` | Show or set whether cc-rotate starts an account's next 5-hour window with a short request as soon as one ends. |
 | `cc-rotate-ctl warm-up <label>` | Start an account's 5-hour window now with one short Haiku request, then read its usage. |
 | `cc-rotate-ctl events` | Recent swaps, logins and problems. |
@@ -355,7 +370,7 @@ When its input or output isn't a terminal, it prints the status once and exits.
 | `cc-rotate-ctl app-account <account>` / `app-account off` | Make the account the desktop app is signed in to the app account, or turn the app account off (`off` always means off). |
 | `cc-rotate-ctl backup <file>` | Print a daily backup of the profile's login file, decrypted. It contains tokens, so keep the output private. |
 | `cc-rotate-ctl config [key] [value]` | Show or change settings. `--unset` restores a default. |
-| `cc-rotate-ctl setup` | Create the cc-rotate profile. `--from <dir>` picks the template, `--force` rebuilds it. `--remove-alias` removes the `cc-rotate` PowerShell function older versions added; with an existing profile, that is all it does. `--keep-existing` keeps an existing profile instead of failing, only updating cc-rotate's hooks in it. |
+| `cc-rotate-ctl setup` | Create the cc-rotate profile. `--from <dir>` picks the template, `--force` rebuilds it. `--remove-alias` removes the `cc-rotate` PowerShell function older versions added; with an existing profile, that is all it does. `--keep-existing` keeps an existing profile instead of failing, only updating cc-rotate's hooks in it and turning off Claude Code's account dialog. |
 | `cc-rotate-ctl dashboard` | Open the desktop app. |
 
 ### Settings
@@ -566,6 +581,7 @@ The app account does not cover:
 - On a Mac, a session that starts signed out although your accounts are signed in is usually one started over SSH (see **macOS over SSH**).
 - Errors from the status line and hooks go to `logs/cc-rotate.log` in the data folder (see **Platforms**).
 - An account marked **Signed out** had its login rejected by Anthropic, or its sign-in ended. Choose **Sign in again** in the app, or run `cc-rotate-ctl login --relogin <label>`.
+- A session stopped at "This session belongs to another account" after a swap has a profile from before cc-rotate turned that question off: run `cc-rotate-ctl setup --keep-existing`, then answer the question once in each open session.
 - After "A session didn't continue", look at that session: if it still shows the usage limit, type `continue`. The notification names the Claude Code version when it isn't one cc-rotate was tested with.
 - A daily encrypted backup of the profile's login file is kept in `backups` in the data folder.
   `cc-rotate-ctl backup <file>` prints one decrypted.

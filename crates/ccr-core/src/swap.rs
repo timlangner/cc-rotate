@@ -748,6 +748,7 @@ pub fn load_pool(store: &Store, now_s: i64) -> Result<(Vec<Candidate>, Policy)> 
     // which was usually 0 for all) share a place.
     let mut positions: Vec<i64> = accounts.iter().map(|a| a.position).collect();
     positions.dedup();
+    let held = store.held_resets(now_s)?;
     let mut pool = Vec::new();
     for account in accounts {
         let order = positions
@@ -774,12 +775,24 @@ pub fn load_pool(store: &Store, now_s: i64) -> Result<(Vec<Candidate>, Policy)> 
             held_back: usage_check::state(store, account.id)?.held_back,
             expiring: None,
             stop_hold_until,
+            held_resets: held
+                .iter()
+                .filter(|r| r.account_id == account.id)
+                .cloned()
+                .collect(),
+            reset_deadline: None,
             account,
         });
     }
     if policy.use_expiring_weekly {
         // The cached rates only: the status line must stay fast (`budget::refresh_rates`).
         let rates = crate::budget::cached_rates(store)?;
+        for c in &mut pool {
+            c.reset_deadline =
+                crate::budget::due_resets(c, &rates, policy.thresholds.session, now_s)
+                    .first()
+                    .copied();
+        }
         let promoted = crate::budget::promoted(store, &pool)?;
         let expiring =
             crate::budget::expiring(&pool, &rates, &promoted, policy.thresholds.session, now_s);
@@ -1327,7 +1340,7 @@ fn run_with(
             );
         }
         let target = match choose(store, req, &pool, policy, active.as_ref(), now_s)? {
-            Choice::Target(account) => account,
+            Choice::Target(account) => *account,
             Choice::Done(outcome) => return Ok(outcome),
         };
         if req.to.is_none()
@@ -2000,7 +2013,7 @@ pub fn install_active_login(
 }
 
 enum Choice {
-    Target(Account),
+    Target(Box<Account>),
     /// No swap: skipped or no account left, already logged.
     Done(SwapOutcome),
 }
@@ -2034,6 +2047,20 @@ fn choose(
                     ));
                 }
                 AccountState::Parked | AccountState::Paused => account,
+            }
+        }
+        // Only the account to use first: the usual pick could be another account, a swap
+        // nothing asked for.
+        None if req.reason == Reason::BurnFirst => {
+            match scheduler::burn_first_target(pool, policy, now_s) {
+                Some(c) => c.account.clone(),
+                None => {
+                    return Ok(Choice::Done(skip(
+                        store,
+                        req,
+                        "no account to use first can take over now",
+                    )?));
+                }
             }
         }
         None if req.reason == Reason::WeeklyExpiring => {
@@ -2088,7 +2115,7 @@ fn choose(
             }
         },
     };
-    Ok(Choice::Target(target))
+    Ok(Choice::Target(Box::new(target)))
 }
 
 fn skip(store: &Store, req: &SwapRequest, why: &str) -> Result<SwapOutcome> {

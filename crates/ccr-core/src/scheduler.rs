@@ -29,7 +29,9 @@ use std::cmp::Ordering;
 
 use serde::Serialize;
 
-use crate::store::{Account, AccountState, Sample, Settings, WeeklyLimitSetting};
+use crate::store::{
+    Account, AccountState, HeldReset, ResetKind, Sample, Settings, WeeklyLimitSetting,
+};
 use crate::time;
 
 pub const FIVE_HOUR: &str = "five_hour";
@@ -339,6 +341,8 @@ pub enum Reason {
     PreferredAvailable,
     /// Spend an at-risk weekly budget before its earlier reset, without waiting for a limit.
     WeeklyExpiring,
+    /// The user wants an account used before every other for now (`Candidate::burn_first`).
+    BurnFirst,
     StopFailure,
     /// The relay saw Anthropic refuse a request because the login is at a limit.
     LimitRefused,
@@ -362,6 +366,7 @@ impl Reason {
             Self::OtherLimit => "threshold_other",
             Self::PreferredAvailable => "preferred_available",
             Self::WeeklyExpiring => "weekly_expiring",
+            Self::BurnFirst => "burn_first",
             Self::StopFailure => "stop_failure",
             Self::LimitRefused => "rate_limit",
             Self::DeadLogin => "dead_login",
@@ -379,6 +384,7 @@ impl Reason {
             "threshold_other" => Self::OtherLimit,
             "preferred_available" => Self::PreferredAvailable,
             "weekly_expiring" => Self::WeeklyExpiring,
+            "burn_first" => Self::BurnFirst,
             "stop_failure" => Self::StopFailure,
             "rate_limit" => Self::LimitRefused,
             "dead_login" => Self::DeadLogin,
@@ -392,7 +398,11 @@ impl Reason {
 
     /// Usage-driven triggers respect the cooldown; the others are urgent or explicit.
     pub fn respects_cooldown(self) -> bool {
-        self.is_threshold() || matches!(self, Self::PreferredAvailable | Self::WeeklyExpiring)
+        self.is_threshold()
+            || matches!(
+                self,
+                Self::PreferredAvailable | Self::WeeklyExpiring | Self::BurnFirst
+            )
     }
 
     /// A window of the active account reached its threshold.
@@ -420,6 +430,11 @@ pub struct Candidate {
     /// that its readings did not show, and no different reading has come since
     /// (`swap::stop_hold_until`). Until then it is not switched back to, and it is picked last.
     pub stop_hold_until: Option<i64>,
+    /// The limit resets it holds that can still be used, the soonest to expire first.
+    pub held_resets: Vec<HeldReset>,
+    /// The last moment to use a weekly refill it holds, when that falls in its current weekly
+    /// window (`budget::due_resets`): its weekly limit has to be reached by then.
+    pub reset_deadline: Option<i64>,
 }
 
 impl Candidate {
@@ -499,6 +514,35 @@ impl Candidate {
         )
     }
 
+    /// The user wants it used before every other account until `Account::burn_first_until`.
+    pub fn burn_first(&self, now_s: i64) -> bool {
+        self.usable()
+            && self
+                .account
+                .burn_first_until
+                .is_some_and(|until| now_s < until)
+    }
+
+    /// The held limit resets that would refill the window keeping it from being used, if any:
+    /// the user can run `/limit-reset` instead of waiting for the reset.
+    pub fn resets_for_blocking(&self) -> Vec<&HeldReset> {
+        let Some(w) = self.blocking() else {
+            return Vec::new();
+        };
+        self.held_resets
+            .iter()
+            .filter(|r| {
+                matches!(
+                    (r.kind, w.kind, w.model.as_deref()),
+                    (ResetKind::Full, _, _)
+                        | (ResetKind::Weekly, WindowKind::Weekly, None)
+                        | (ResetKind::Fable, WindowKind::Weekly, Some("fable"))
+                        | (ResetKind::FiveHour, WindowKind::Session, _)
+                )
+            })
+            .collect()
+    }
+
     /// Parked and below every threshold that applies: the scheduler may pick it.
     pub fn eligible(&self) -> bool {
         self.account.state == AccountState::Parked && self.blocking().is_none() && !self.held_back
@@ -569,7 +613,7 @@ impl Policy {
         let deadline = self
             .expiring(c)
             .filter(|_| tier == 1)
-            .map(|e| e.resets_at)
+            .map(|e| e.deadline)
             .or_else(|| {
                 c.weekly()
                     .filter(|_| {
@@ -579,6 +623,7 @@ impl Policy {
                     })
                     .and_then(|w| w.resets_at)
                     .filter(|&r| r > now_s)
+                    .map(|r| c.reset_deadline.map_or(r, |d| d.min(r)))
             })
             .unwrap_or(i64::MAX);
         (
@@ -621,6 +666,7 @@ impl Policy {
     fn pick_order(&self, a: &Candidate, b: &Candidate, now_s: i64) -> Ordering {
         a.on_stop_hold(now_s)
             .cmp(&b.on_stop_hold(now_s))
+            .then(b.burn_first(now_s).cmp(&a.burn_first(now_s)))
             .then(self.rank(a, now_s).cmp(&self.rank(b, now_s)))
             .then(self.place(a, now_s).cmp(&self.place(b, now_s)))
             .then(b.room(self.thresholds).total_cmp(&a.room(self.thresholds)))
@@ -659,6 +705,7 @@ pub fn switch_back_target(
     if !policy.prefer_no_weekly_limit
         || active.weekly_limit == WeeklyLimit::None
         || active.blocking().is_some()
+        || active.burn_first(now_s)
     {
         return None;
     }
@@ -684,6 +731,7 @@ pub fn expiring_target(candidates: &[Candidate], policy: Policy, now_s: i64) -> 
         .find(|c| c.account.state == AccountState::Active)?;
     if !policy.use_expiring_weekly
         || active.blocking().is_some()
+        || active.burn_first(now_s)
         || (policy.prefer_no_weekly_limit && active.weekly_limit == WeeklyLimit::None)
     {
         return None;
@@ -691,7 +739,8 @@ pub fn expiring_target(candidates: &[Candidate], policy: Policy, now_s: i64) -> 
     let deadline = active
         .weekly()
         .and_then(|w| w.resets_at)
-        .filter(|&t| active.account.use_expiring && t > now_s);
+        .filter(|&t| active.account.use_expiring && t > now_s)
+        .map(|t| active.reset_deadline.map_or(t, |d| d.min(t)));
     candidates
         .iter()
         .filter(|c| {
@@ -705,9 +754,29 @@ pub fn expiring_target(candidates: &[Candidate], policy: Policy, now_s: i64) -> 
                 })
                 && !c.on_stop_hold(now_s)
                 && policy.expiring(c).is_some_and(|e| {
-                    e.resets_at > now_s && deadline.is_none_or(|d| e.resets_at < d - 60)
+                    e.deadline > now_s && deadline.is_none_or(|d| e.deadline < d - 60)
                 })
         })
+        .min_by(|a, b| policy.pick_order(a, b, now_s))
+}
+
+/// An account the user wants used first (`Candidate::burn_first`) takes over as soon as it
+/// can be used with `SWITCH_BACK_MARGIN` to spare, unless the account in use is one too or is
+/// over a threshold (the threshold trigger handles that, and the pick puts it first).
+pub fn burn_first_target(
+    candidates: &[Candidate],
+    policy: Policy,
+    now_s: i64,
+) -> Option<&Candidate> {
+    let active = candidates
+        .iter()
+        .find(|c| c.account.state == AccountState::Active)?;
+    if active.burn_first(now_s) || active.blocking().is_some() {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|c| c.eligible() && c.burn_first(now_s) && c.has_margin() && !c.on_stop_hold(now_s))
         .min_by(|a, b| policy.pick_order(a, b, now_s))
 }
 
@@ -717,8 +786,11 @@ pub fn proactive_target(
     policy: Policy,
     now_s: i64,
 ) -> Option<(Reason, &Candidate)> {
-    switch_back_target(candidates, policy, now_s)
-        .map(|c| (Reason::PreferredAvailable, c))
+    burn_first_target(candidates, policy, now_s)
+        .map(|c| (Reason::BurnFirst, c))
+        .or_else(|| {
+            switch_back_target(candidates, policy, now_s).map(|c| (Reason::PreferredAvailable, c))
+        })
         .or_else(|| expiring_target(candidates, policy, now_s).map(|c| (Reason::WeeklyExpiring, c)))
 }
 
@@ -764,7 +836,7 @@ impl Timing {
 }
 
 /// Whether a tick should request a swap now. `thresholds: false` leaves out the threshold
-/// triggers (the app's background sync, which has no live reading of its own).
+/// triggers (the app's background sync without a recent check of the account in use).
 pub fn decide(
     candidates: &[Candidate],
     policy: Policy,
@@ -850,12 +922,22 @@ fn open_reason(c: &Candidate, policy: Policy, tied: bool, now_s: i64) -> String 
             time::span(until - now_s)
         );
     }
+    if let Some(until) = c.account.burn_first_until.filter(|_| c.burn_first(now_s)) {
+        return format!("you want it used first, for {}", time::span(until - now_s));
+    }
     if let Some(e) = policy.expiring(c) {
-        return format!(
-            "weekly budget expires in {} with {:.0}% left",
-            time::span(e.resets_at - now_s),
-            e.left
-        );
+        return match c.reset_deadline.filter(|&d| d < e.resets_at) {
+            Some(d) => format!(
+                "holds a limit reset to use within {}, with {:.0}% of its week left",
+                time::span(d - now_s),
+                e.left
+            ),
+            None => format!(
+                "weekly budget expires in {} with {:.0}% left",
+                time::span(e.resets_at - now_s),
+                e.left
+            ),
+        };
     }
     let mut parts: Vec<String> = Vec::new();
     if policy.prefer_no_weekly_limit {
@@ -905,6 +987,13 @@ fn closed_reason(c: &Candidate, now_s: i64) -> String {
             let mut text = format!("{} limit at {:.0}%", w.label, w.pct);
             if let Some(until) = c.blocked_until().filter(|&u| u > now_s) {
                 text.push_str(&format!(", resets in {}", time::span(until - now_s)));
+            }
+            if let Some(r) = c.resets_for_blocking().first() {
+                text.push_str(&format!(
+                    "; it holds a {} limit reset for {} (/limit-reset while it's in use refills it)",
+                    r.kind.label(),
+                    time::span(r.valid_until - now_s)
+                ));
             }
             text
         }
@@ -962,6 +1051,7 @@ mod tests {
             weekly_cap: None,
             use_expiring: true,
             keep_running: false,
+            burn_first_until: None,
             added_at: 0,
             last_login_at: None,
         }
@@ -994,8 +1084,144 @@ mod tests {
             held_back: false,
             expiring: None,
             stop_hold_until: None,
+            held_resets: Vec::new(),
+            reset_deadline: None,
             account,
         }
+    }
+
+    fn burning(mut c: Candidate, for_s: i64) -> Candidate {
+        c.account.burn_first_until = Some(NOW + for_s);
+        c
+    }
+
+    #[test]
+    fn an_account_to_use_first_goes_ahead_of_every_other() {
+        let a = cand(
+            acct(1, "a", AccountState::Parked, 1),
+            WeeklyLimit::None,
+            &[("five_hour", 10.0, NOW + 3600)],
+        );
+        let b = cand(
+            acct(2, "b", AccountState::Parked, 2),
+            WeeklyLimit::Has,
+            &[
+                ("five_hour", 0.0, NOW - 1),
+                ("seven_day", 30.0, NOW + 86_400),
+            ],
+        );
+        let pool = [a.clone(), b.clone()];
+        assert_eq!(pick(&pool, POLICY, None, NOW).unwrap().account.id, 1);
+        let pool = [a.clone(), burning(b.clone(), 3600)];
+        assert_eq!(pick(&pool, POLICY, None, NOW).unwrap().account.id, 2);
+        // Once its time is up, it goes back to its usual place.
+        let pool = [a, burning(b, -1)];
+        assert_eq!(pick(&pool, POLICY, None, NOW).unwrap().account.id, 1);
+    }
+
+    #[test]
+    fn an_account_to_use_first_takes_over_and_is_kept() {
+        let active = cand(
+            acct(1, "a", AccountState::Active, 1),
+            WeeklyLimit::Has,
+            &[
+                ("five_hour", 40.0, NOW + 3600),
+                ("seven_day", 30.0, NOW + 86_400),
+            ],
+        );
+        let first = burning(
+            cand(
+                acct(2, "b", AccountState::Parked, 2),
+                WeeklyLimit::Has,
+                &[
+                    ("five_hour", 0.0, NOW - 1),
+                    ("seven_day", 10.0, NOW + 5 * 86_400),
+                ],
+            ),
+            86_400,
+        );
+        let pool = [active.clone(), first.clone()];
+        let (reason, target) = proactive_target(&pool, POLICY, NOW).unwrap();
+        assert_eq!((reason, target.account.id), (Reason::BurnFirst, 2));
+        assert!(Reason::BurnFirst.respects_cooldown());
+        assert_eq!(Reason::parse("burn_first"), Some(Reason::BurnFirst));
+
+        // In use, it is not left for an account without a weekly limit.
+        let mut in_use = first.clone();
+        in_use.account.state = AccountState::Active;
+        let unlimited = cand(
+            acct(3, "c", AccountState::Parked, 3),
+            WeeklyLimit::None,
+            &[("five_hour", 0.0, NOW - 1)],
+        );
+        let pool = [in_use.clone(), unlimited.clone()];
+        assert!(proactive_target(&pool, POLICY, NOW).is_none());
+        // Without it, the account without a weekly limit would take over.
+        let mut plain = in_use;
+        plain.account.burn_first_until = None;
+        let pool = [plain, unlimited];
+        assert_eq!(
+            proactive_target(&pool, POLICY, NOW).map(|(r, _)| r),
+            Some(Reason::PreferredAvailable)
+        );
+    }
+
+    #[test]
+    fn a_reset_deadline_moves_an_account_up_and_a_blocked_one_says_how_to_use_it() {
+        let held = |kind, until| HeldReset {
+            id: 1,
+            account_id: 2,
+            kind,
+            valid_until: until,
+        };
+        let early = cand(
+            acct(1, "a", AccountState::Parked, 1),
+            WeeklyLimit::Has,
+            &[("seven_day", 10.0, NOW + 2 * 86_400)],
+        );
+        let mut later = cand(
+            acct(2, "b", AccountState::Parked, 2),
+            WeeklyLimit::Has,
+            &[("seven_day", 10.0, NOW + 4 * 86_400)],
+        );
+        assert_eq!(
+            pick(&[early.clone(), later.clone()], POLICY, None, NOW)
+                .unwrap()
+                .account
+                .id,
+            1
+        );
+        later.reset_deadline = Some(NOW + 86_400);
+        assert_eq!(
+            pick(&[early, later], POLICY, None, NOW).unwrap().account.id,
+            2
+        );
+
+        let mut at_limit = cand(
+            acct(2, "b", AccountState::Parked, 2),
+            WeeklyLimit::Has,
+            &[
+                ("seven_day", 100.0, NOW + 4 * 86_400),
+                ("seven_day_fable", 20.0, NOW + 4 * 86_400),
+            ],
+        );
+        at_limit.held_resets = vec![held(ResetKind::Fable, NOW + 86_400)];
+        assert!(
+            at_limit.resets_for_blocking().is_empty(),
+            "a Fable reset doesn't refill it"
+        );
+        at_limit
+            .held_resets
+            .push(held(ResetKind::Weekly, NOW + 86_400));
+        assert_eq!(at_limit.resets_for_blocking().len(), 1);
+        let ranked = ranking(&[at_limit], POLICY, NOW);
+        assert!(
+            ranked[0]
+                .reason
+                .contains("holds a weekly limit reset for 1d 0h"),
+            "{}",
+            ranked[0].reason
+        );
     }
 
     #[test]
@@ -1496,6 +1722,8 @@ mod tests {
             hours_needed: 80.0,
             hours_available: 20.0,
             resets_at: NOW + 3 * 86_400,
+            deadline: NOW + 3 * 86_400,
+            refills: 0,
         });
         let pool = [sooner, later];
         for policy in [POLICY, STRICT] {
@@ -1536,6 +1764,8 @@ mod tests {
             hours_needed: 20.0,
             hours_available: 10.0,
             resets_at: NOW + 86_400,
+            deadline: NOW + 86_400,
+            refills: 0,
         });
         let timing = Timing {
             now_ms: NOW * 1000,
@@ -1603,6 +1833,8 @@ mod tests {
         );
         expiring.expiring = Some(crate::budget::Expiring {
             resets_at: NOW + 86_400,
+            deadline: NOW + 86_400,
+            refills: 0,
             left: 80.0,
             hours_needed: 30.0,
             hours_available: 20.0,
